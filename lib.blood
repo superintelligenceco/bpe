@@ -1,0 +1,192 @@
+namespace bpe
+
+/// Why a vocabulary was refused, or a token could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum BpeError {
+    /// Line `line` (from 1) is not `<base64> <rank>`.
+    BadLine { line: u64 }
+    /// Two tokens share this id.
+    DuplicateRank { rank: u32 }
+    /// The token with this id repeats the bytes of an earlier one.
+    DuplicateToken { rank: u32 }
+    /// The token with this id has no bytes.
+    EmptyToken { rank: u32 }
+    /// The id is not below `MAX_VOCAB`.
+    RankTooLarge { rank: u32 }
+    /// All tokens together pass 4 GiB.
+    VocabTooLarge
+    /// No token is this single byte, so some input could not be encoded.
+    MissingByte { byte: u8 }
+    /// No token has this id.
+    UnknownToken { id: u32 }
+}
+
+/// A byte-pair encoder and decoder. It never changes after construction, so threads can share one.
+pub struct Tokenizer {
+    priv vocab: Vocab
+    priv byte_ids: Vec<u32>
+    priv mergeable: u64
+    priv specials: Map<str, u32>
+    /// Distinct byte lengths of the special tokens, longest first.
+    priv special_lens: Vec<u64>
+    /// Whether a special token starts with this byte.
+    priv special_starts: Vec<bool>
+    priv pattern: Pattern
+}
+
+/// Checks and indexes a vocabulary whose mergeable tokens are already in `vocab`.
+priv fn finish(move vocab: Vocab, mergeable: u64, specials: Map<str, u32>) -> Tokenizer fails { BpeError } {
+    let byte_ids: Vec<u32> = []
+    for b in 0u32..256 {
+        let id = find_token(vocab, [b.to_u8()], 0, 1)
+        if id == NO_RANK { fail .MissingByte(b.to_u8()) }
+        byte_ids.push(id)
+    }
+    let starts = Vec.filled(256, false)
+    let lens: Vec<u64> = []
+    let texts = specials.keys_view()
+    let ids = specials.values_view()
+    for i in 0..texts.len() {
+        let text: view str = texts[i]
+        add_bytes(mut vocab, text, ids[i])?
+        starts[text.byte(0).to_u64()] = true
+        if !lens.contains(text.len()) { lens.push(text.len()) }
+    }
+    lens.sort_by { a, b => b.cmp(a) }
+    Tokenizer {
+        vocab
+        byte_ids
+        mergeable
+        specials: specials.clone()
+        special_lens: lens
+        special_starts: starts
+        pattern: .Cl100k
+    }
+}
+
+/// Builds a tokenizer from each mergeable token's bytes and rank, `tiktoken`'s `mergeable_ranks`.
+/// All 256 single bytes must be there. Splits text as `Pattern.Cl100k`; see `with_pattern`.
+pub fn Tokenizer.from_ranks(ranks: Map<Vec<u8>, u32>, special_tokens: Map<str, u32>) -> Tokenizer fails { BpeError } {
+    let vocab = empty_vocab()
+    reserve_slots(mut vocab, ranks.len())
+    let tokens = ranks.keys_view()
+    let ids = ranks.values_view()
+    for i in 0..tokens.len() {
+        add_token(mut vocab, tokens[i], ids[i], i + 1)?
+    }
+    finish(move vocab, ranks.len(), special_tokens)?
+}
+
+/// Reads the text of a `.tiktoken` file, one `<base64> <rank>` a line. Splits text as
+/// `Pattern.Cl100k`: call `with_pattern(.O200k)` for `o200k_base`, `.R50k` for `r50k_base`.
+pub fn Tokenizer.from_tiktoken_str(content: str, special_tokens: Map<str, u32>) -> Tokenizer fails { BpeError } {
+    from_tiktoken_bytes(content, special_tokens)?
+}
+
+/// `from_tiktoken_str` on the file at `path`.
+pub fn Tokenizer.from_tiktoken_file(path: str, special_tokens: Map<str, u32>) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, BpeError } {
+    let content = std.sys.Fs.read(path)?
+    from_tiktoken_bytes(content, special_tokens)?
+}
+
+priv fn from_tiktoken_bytes(src: [u8], special_tokens: Map<str, u32>) -> Tokenizer fails { BpeError } {
+    let vocab = empty_vocab()
+    let token: Vec<u8> = []
+    let at: u64 = 0
+    let line: u64 = 0
+    let count: u64 = 0
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        line += 1
+        if start == end { continue }
+        let gap = src.find_byte(start, end, ' ')
+        let rank = parse_rank(src[std.num.min(gap + 1, end)..end], line)?
+        token.clear()
+        decode_base64(src[start..gap], mut token, line)?
+        count += 1
+        add_token(mut vocab, token, rank, count)?
+    }
+    finish(move vocab, count, special_tokens)?
+}
+
+priv fn parse_rank(digits: [u8], line: u64) -> u32 fails { BpeError } {
+    if digits.len() == 0 || digits.len() > 10 { fail .BadLine(line) }
+    let n: u64 = 0
+    for d in digits {
+        if d < '0' || d > '9' { fail .BadLine(line) }
+        n = n * 10 + (d - '0').to_u64()
+    }
+    if n > std.u32.MAX.to_u64() { fail .BadLine(line) }
+    n.to_u32()
+}
+
+/// Appends the bytes of padded standard base64.
+priv fn decode_base64(text: [u8], mut out: Vec<u8>, line: u64) fails { BpeError } {
+    let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => fail .BadLine(line) }
+    out.push_bytes(bytes)
+}
+
+/// The vocabulary as `.tiktoken` text, in rank order. Special tokens are not part of that format.
+pub fn Tokenizer.to_tiktoken_str(t: Tokenizer) -> str {
+    let out = ""
+    for i in 0..t.vocab.token_lens.len() {
+        let id = i.to_u32()
+        let bytes = token_view(t.vocab, id)
+        if bytes.len() == 0 || find_token(t.vocab, bytes, 0, bytes.len()) != id { continue }
+        out.push(std.enc.base64_str(bytes, .Standard))
+        out.push(" $id\n")
+    }
+    out
+}
+
+/// The same vocabulary, splitting text by `pattern`.
+pub fn Tokenizer.with_pattern(move t: Tokenizer, pattern: Pattern) -> Tokenizer {
+    t.pattern = pattern
+    t
+}
+
+pub fn Tokenizer.pattern(t: Tokenizer) -> Pattern { t.pattern }
+
+/// How many tokens there are, special ones included.
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 { t.mergeable + t.specials.len() }
+
+/// The bytes `id` stands for, or `.None` when no token has it.
+pub fn Tokenizer.token_bytes(t: Tokenizer, id: u32) -> Option<[u8]> {
+    let bytes = token_view(t.vocab, id)
+    if bytes.len() == 0 { .None } else { .Some(bytes) }
+}
+
+/// The id of a special token.
+pub fn Tokenizer.special_id(t: Tokenizer, text: str) -> Option<u32> { t.specials.get_cloned_str(text) }
+
+/// Appends the bytes of `tokens` to `out`. Traps on an id no token has.
+pub fn Tokenizer.decode_into(t: Tokenizer, tokens: [u32], mut out: std.bytes.Bytes) {
+    for id in tokens {
+        let bytes = token_view(t.vocab, id)
+        assert bytes.len() > 0
+        out.push_bytes(bytes)
+    }
+}
+
+/// The exact bytes `tokens` stand for. Traps on an id no token has; use `try_decode_bytes` for
+/// tokens you did not make.
+pub fn Tokenizer.decode_bytes(t: Tokenizer, tokens: [u32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(tokens.len() * 4)
+    t.decode_into(tokens, mut out)
+    out
+}
+
+/// The text of `tokens`, with U+FFFD for bytes that are not UTF-8, as when a character is cut
+/// between tokens. Traps on an id no token has.
+pub fn Tokenizer.decode(t: Tokenizer, tokens: [u32]) -> str {
+    std.text.from_utf8_lossy(t.decode_bytes(tokens))
+}
+
+/// `decode_bytes` that fails with `UnknownToken` instead of trapping.
+pub fn Tokenizer.try_decode_bytes(t: Tokenizer, tokens: [u32]) -> std.bytes.Bytes fails { BpeError } {
+    for id in tokens {
+        if token_view(t.vocab, id).len() == 0 { fail .UnknownToken(id) }
+    }
+    t.decode_bytes(tokens)
+}

@@ -1,0 +1,293 @@
+namespace bpe
+
+/// Pieces this long or longer merge through a heap, so a megabyte of one letter stays fast.
+priv const HEAP_FROM: u64 = 128
+
+/// One part of a piece being merged.
+@derive(Copy)
+priv struct Part {
+    /// Where the part starts in its piece.
+    start: u32
+    /// Rank of this part joined with the next, or `NO_RANK`.
+    rank: u32
+}
+
+/// Working memory for encoding. Keep one per thread: once it has grown to the longest piece seen,
+/// encoding allocates only when `out` must grow.
+pub struct EncodeScratch {
+    priv parts: Vec<Part>
+    /// For long pieces, indexed by byte: start of the part after this one, and before it.
+    priv next: Vec<u32>
+    priv prev: Vec<u32>
+    priv ranks: Vec<u32>
+    /// Min-heap of `rank << 32 | start`.
+    priv heap: Vec<u64>
+    priv tokens: Vec<u32>
+}
+
+pub fn EncodeScratch.new() -> EncodeScratch {
+    EncodeScratch { parts: Vec.with_capacity(HEAP_FROM + 1), next: [], prev: [], ranks: [], heap: [], tokens: [] }
+}
+
+/// Scratch that will not grow for pieces of up to `piece_len` bytes.
+pub fn EncodeScratch.with_capacity(piece_len: u64) -> EncodeScratch {
+    let s = EncodeScratch.new()
+    if piece_len >= HEAP_FROM {
+        s.next.reserve(piece_len + 1)
+        s.prev.reserve(piece_len + 1)
+        s.ranks.reserve(piece_len + 1)
+        s.heap.reserve(piece_len * 3)
+    }
+    s.tokens.reserve(piece_len)
+    s
+}
+
+/// Rank of `text[from..to]` as one token.
+@inline
+@overflow(wrap)
+priv fn rank_between(v: Vocab, text: [u8], from: u64, to: u64) -> u32 {
+    find_token(v, text, from, to - from)
+}
+
+/// `tiktoken`'s `byte_pair_encode` for a piece that is not one token: join the lowest-ranked
+/// neighbours, leftmost first, until no pair is a token.
+@overflow(wrap)
+priv fn merge_short(t: Tokenizer, text: [u8], at: u64, len: u64, mut parts: Vec<Part>, mut out: Vec<u32>) {
+    parts.clear()
+    let best: u32 = NO_RANK
+    let best_at: u64 = 0
+    let before = text[at].to_u64()
+    for i in 1..len {
+        let b = text[at + i].to_u64()
+        let rank = t.vocab.pairs[before | (b << 8)]
+        parts.push(Part { start: (i - 1).to_u32(), rank })
+        if rank < best {
+            best = rank
+            best_at = i - 1
+        }
+        before = b
+    }
+    parts.push(Part { start: (len - 1).to_u32(), rank: NO_RANK })
+    parts.push(Part { start: len.to_u32(), rank: NO_RANK })
+    let live = len
+    let p = parts.view_of_mut()
+    while best != NO_RANK {
+        // Part `best_at` swallows the one after it.
+        let i = best_at
+        let end = p[i + 2].start.to_u64()
+        p[i].rank = if i + 2 < live { rank_between(t.vocab, text, at + p[i].start.to_u64(), at + p[i + 3].start.to_u64()) } else { NO_RANK }
+        if i > 0 {
+            p[i - 1].rank = rank_between(t.vocab, text, at + p[i - 1].start.to_u64(), at + end)
+        }
+        live -= 1
+        for j in i + 1..live + 1 { p[j] = p[j + 1] }
+        best = NO_RANK
+        for j in 0..live {
+            if p[j].rank < best {
+                best = p[j].rank
+                best_at = j
+            }
+        }
+    }
+    for i in 0..live {
+        let from = p[i].start.to_u64()
+        let size = p[i + 1].start.to_u64() - from
+        out.push(if size == 1 { t.byte_ids[text[at + from].to_u64()] } else { find_token(t.vocab, text, at + from, size) })
+    }
+}
+
+@overflow(wrap)
+priv fn heap_push(mut heap: Vec<u64>, x: u64) {
+    let i = heap.len()
+    heap.push(x)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if heap[up] <= x { break }
+        heap[i] = heap[up]
+        i = up
+    }
+    heap[i] = x
+}
+
+/// Removes and returns the least entry. The heap must not be empty.
+@overflow(wrap)
+priv fn heap_pop(mut heap: Vec<u64>) -> u64 {
+    let least = heap[0]
+    let n = heap.len() - 1
+    let x = heap[n]
+    heap.truncate(n)
+    if n == 0 { return least }
+    let i: u64 = 0
+    loop {
+        let child = i * 2 + 1
+        if child >= n { break }
+        if child + 1 < n && heap[child + 1] < heap[child] { child += 1 }
+        if x <= heap[child] { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = x
+    least
+}
+
+/// Re-ranks the part at `i` joined with the part after it.
+@inline
+@overflow(wrap)
+priv fn rerank(v: Vocab, text: [u8], at: u64, len: u64, i: u64, mut s: EncodeScratch) {
+    let mid = s.next[i].to_u64()
+    let rank = if mid < len { rank_between(v, text, at + i, at + s.next[mid].to_u64()) } else { NO_RANK }
+    s.ranks[i] = rank
+    if rank != NO_RANK { heap_push(mut s.heap, (rank.to_u64() << 32) | i) }
+}
+
+/// `merge_short` in O(n log n). A heap entry is stale once its part's rank has changed.
+@inline(never)
+@overflow(wrap)
+priv fn merge_long(t: Tokenizer, text: [u8], at: u64, len: u64, mut s: EncodeScratch, mut out: Vec<u32>) {
+    assert len < NO_RANK.to_u64()
+    s.next.clear()
+    s.prev.clear()
+    s.ranks.clear()
+    s.heap.clear()
+    for i in 0..len {
+        let rank = if i + 1 < len { t.vocab.pairs[text[at + i].to_u64() | (text[at + i + 1].to_u64() << 8)] } else { NO_RANK }
+        s.next.push((i + 1).to_u32())
+        s.prev.push(if i == 0 { NO_RANK } else { (i - 1).to_u32() })
+        s.ranks.push(rank)
+        if rank != NO_RANK { heap_push(mut s.heap, (rank.to_u64() << 32) | i) }
+    }
+    while s.heap.len() > 0 {
+        let top = heap_pop(mut s.heap)
+        let i = top & 0xFFFF_FFFF
+        if s.ranks[i].to_u64() != top >> 32 { continue }
+        let gone = s.next[i].to_u64()
+        let after = s.next[gone]
+        s.next[i] = after
+        s.ranks[gone] = NO_RANK
+        if after.to_u64() < len { s.prev[after.to_u64()] = i.to_u32() }
+        rerank(t.vocab, text, at, len, i, mut s)
+        if s.prev[i] != NO_RANK { rerank(t.vocab, text, at, len, s.prev[i].to_u64(), mut s) }
+    }
+    let from: u64 = 0
+    while from < len {
+        let to = s.next[from].to_u64()
+        out.push(find_token(t.vocab, text, at + from, to - from))
+        from = to
+    }
+}
+
+/// Appends the tokens of the piece `text[at..end]`.
+@inline
+@overflow(wrap)
+priv fn encode_piece(t: Tokenizer, text: [u8], at: u64, end: u64, mut s: EncodeScratch, mut out: Vec<u32>) {
+    let len = end - at
+    let whole = find_token(t.vocab, text, at, len)
+    if whole != NO_RANK {
+        out.push(whole)
+    } else if len < HEAP_FROM {
+        merge_short(t, text, at, len, mut s.parts, mut out)
+    } else {
+        merge_long(t, text, at, len, mut s, mut out)
+    }
+}
+
+/// Appends the tokens of `text` to `out`, reading special tokens as plain text. Allocates only to
+/// grow `scratch` or `out`. `text` may be a `str` or any bytes; bytes that are not UTF-8 split like
+/// punctuation.
+pub fn Tokenizer.encode_into(t: Tokenizer, text: [u8], mut scratch: EncodeScratch, mut out: Vec<u32>) {
+    match t.pattern {
+        .Cl100k => {
+            let at: u64 = 0
+            while at < text.len() {
+                let end = cl100k_end(text, at)
+                encode_piece(t, text, at, end, mut scratch, mut out)
+                at = end
+            }
+        }
+        .O200k | .R50k => {
+            let at: u64 = 0
+            while at < text.len() {
+                let end = piece_end(t.pattern, text, at)
+                encode_piece(t, text, at, end, mut scratch, mut out)
+                at = end
+            }
+        }
+    }
+}
+
+/// The tokens of `text`, reading special tokens as plain text. Use this for text you do not trust.
+pub fn Tokenizer.encode_ordinary(t: Tokenizer, text: str) -> Vec<u32> { t.encode_bytes(text) }
+
+/// `encode_ordinary` for any bytes. `decode_bytes` gives them back exactly.
+pub fn Tokenizer.encode_bytes(t: Tokenizer, bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 3 + 8)
+    let scratch = EncodeScratch.new()
+    t.encode_into(bytes, mut scratch, mut out)
+    out
+}
+
+/// The tokens of `text`, turning each special token spelled in it into its id. Never pass text from
+/// a user: it could forge a control token.
+pub fn Tokenizer.encode_with_special(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len() / 3 + 8)
+    let scratch = EncodeScratch.new()
+    t.encode_with_special_into(text, mut scratch, mut out)
+    out
+}
+
+/// `encode_with_special` into buffers you keep, as `encode_into` does. The earliest special token
+/// wins, and the longest of those that start together.
+pub fn Tokenizer.encode_with_special_into(t: Tokenizer, text: [u8], mut scratch: EncodeScratch, mut out: Vec<u32>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if t.special_starts[text[at].to_u64()] {
+            if special_at(t, text, at) is .Some(hit) {
+                t.encode_into(text[from..at], mut scratch, mut out)
+                out.push(hit.0)
+                at += hit.1
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    t.encode_into(text[from..], mut scratch, mut out)
+}
+
+/// Id and byte length of the longest special token at `at`.
+priv fn special_at(t: Tokenizer, text: [u8], at: u64) -> Option<(u32, u64)> {
+    for len in t.special_lens {
+        if len <= text.len() - at {
+            if t.specials.lookup_bytes(text[at..at + len]) is .Some(id) { return .Some((id, len)) }
+        }
+    }
+    .None
+}
+
+/// How many tokens `encode_ordinary` gives, without keeping them.
+pub fn Tokenizer.count_tokens(t: Tokenizer, text: str) -> u64 {
+    let scratch = EncodeScratch.new()
+    t.count_tokens_with(text, mut scratch)
+}
+
+/// `count_tokens` with scratch you keep.
+pub fn Tokenizer.count_tokens_with(t: Tokenizer, text: [u8], mut scratch: EncodeScratch) -> u64 {
+    let total: u64 = 0
+    let tokens = std.mem.take(mut scratch.tokens)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = piece_end(t.pattern, text, at)
+        tokens.clear()
+        encode_piece(t, text, at, end, mut scratch, mut tokens)
+        total += tokens.len()
+        at = end
+    }
+    scratch.tokens = tokens
+    total
+}
+
+/// `encode_ordinary` of each text on every core, in order. Pass `std.tasks.PoolTasks` for threads.
+pub fn Tokenizer.encode_batch(t: Tokenizer, texts: [str]) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(texts, 1) { text => t.encode_ordinary(text) }
+}

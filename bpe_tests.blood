@@ -1,0 +1,236 @@
+namespace bpe
+
+priv fn sample_corpus() -> str {
+    "SuperintelligenceCo builds high-performance systems libraries in Blood. Modern LLM serving pipelines tokenize millions of tokens per second across English prose, source code (fn main() -> u64 { let x = 42; return x * 2; }), contractions (don't, we've, it's, I'd've), numbers (1234567890, 3.14159), and Unicode (café, 你好世界, مرحبا, 🚀).\n"
+}
+
+priv fn sample_4x() -> str {
+    let c = sample_corpus()
+    "$c$c$c$c"
+}
+
+priv fn train_demo_tokenizer() -> Tokenizer fails { BpeError } {
+    let text = sample_4x()
+    train(text, 340u32, Pattern.Cl100k)?
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: Training, Encoding, Decoding, Special Tokens, Errors
+// ---------------------------------------------------------------------------
+
+test "bpe.train builds valid deterministic tokenizer with exact lossless round-trip" {
+    let tok = train_demo_tokenizer()?
+    assert tok.vocab_size() > 256
+    assert tok.vocab_size() <= 340
+
+    let text = sample_corpus()
+    let ids = tok.encode_ordinary(text)
+    assert ids.len() > 0
+    // Trained merges must compress below raw byte count
+    assert ids.len() < text.len()
+    assert tok.decode(ids.view_of()) == text
+    assert tok.count_tokens(text) == ids.len()
+
+    // Exact byte-for-byte round-trip via encode_bytes / decode_bytes
+    let raw: [u8; 8] = [0x00, 0xFF, 0x80, 0x7F, 0xFE, 0x01, 0x41, 0xC0]
+    let raw_ids = tok.encode_bytes(raw)
+    let raw_back = tok.decode_bytes(raw_ids.view_of())
+    assert raw_back.len() == raw.len()
+    for i in 0u64..raw.len() {
+        assert raw_back.byte(i) == raw[i]
+    }
+}
+
+test "tiktoken format round-trip (to_tiktoken_str -> from_tiktoken_str & MemFs file load)" {
+    let tok = train_demo_tokenizer()?
+    let serialized = tok.to_tiktoken_str()
+    assert serialized.len() > 0
+
+    let specials = Pattern.Cl100k.special_tokens()
+    let reloaded = Tokenizer.from_tiktoken_str(serialized, specials)?
+    assert reloaded.vocab_size() == tok.vocab_size() + specials.len()
+
+    let msg = "Hello <|endoftext|> world <|fim_prefix|> code!"
+    let ord = reloaded.encode_ordinary(msg)
+    let with_sp = reloaded.encode_with_special(msg)
+    assert reloaded.decode(ord.view_of()) == msg
+    assert reloaded.decode(with_sp.view_of()) == msg
+    // encode_with_special must emit exact special token IDs 100257 and 100258
+    let has_eot = for id in with_sp.view_of() {
+        if id == 100257u32 { break true }
+    } else {
+        false
+    }
+    let has_fim = for id in with_sp.view_of() {
+        if id == 100258u32 { break true }
+    } else {
+        false
+    }
+    assert has_eot && has_fim
+    // encode_ordinary must NEVER emit special token IDs
+    let ord_has_eot = for id in ord.view_of() {
+        if id == 100257u32 { break true }
+    } else {
+        false
+    }
+    assert !ord_has_eot
+
+    // Deterministic MemFs file loading test (zero real disk I/O)
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(serialized)
+        std.sys.Fs.write("/vocab.tiktoken", bytes.into_vec())?
+        let from_file = Tokenizer.from_tiktoken_file("/vocab.tiktoken", specials)?
+        let ids_file = from_file.encode_with_special(msg)
+        assert ids_file.len() == with_sp.len()
+        for i in 0u64..with_sp.len() {
+            assert ids_file[i] == with_sp[i]
+        }
+    }
+}
+
+test "long pieces >= 128 bytes exercise heap merge_long path and round-trip losslessly" {
+    let tok = train_demo_tokenizer()?
+    let long = ""
+    for _ in 0u64..80u64 { long.push("Blood") }
+    let ids = tok.encode_ordinary(long)
+    assert ids.len() > 0
+    assert ids.len() < long.len()
+    assert tok.decode(ids.view_of()) == long
+
+    // Test across all three pre-tokenizer patterns (Cl100k, O200k, R50k)
+    let serialized = tok.to_tiktoken_str()
+    let t_o200k = Tokenizer.from_tiktoken_str(serialized, Map.new())?.with_pattern(Pattern.O200k)
+    let t_r50k = Tokenizer.from_tiktoken_str(serialized, Map.new())?.with_pattern(Pattern.R50k)
+    assert t_o200k.decode(t_o200k.encode_ordinary(sample_corpus()).view_of()) == sample_corpus()
+    assert t_r50k.decode(t_r50k.encode_ordinary(sample_corpus()).view_of()) == sample_corpus()
+}
+
+test "multi-core encode_batch matches sequential encode_ordinary" {
+    let tok = train_demo_tokenizer()?
+    let texts: Vec<str> = []
+    for i in 0u64..24u64 {
+        let c = sample_corpus()
+        texts.push("Batch item #$i: $c")
+    }
+    let batch = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        tok.encode_batch(texts.view_of())
+    }
+    assert batch.len() == texts.len()
+    for i in 0u64..texts.len() {
+        let seq = tok.encode_ordinary(texts[i])
+        assert batch[i].len() == seq.len()
+        for j in 0u64..seq.len() {
+            assert batch[i][j] == seq[j]
+        }
+    }
+}
+
+test "error handling rejects malformed tiktoken lines, missing bytes, and unknown token IDs" {
+    let bad_line = try {
+        let _ = Tokenizer.from_tiktoken_str("not_a_valid_line\n", Map.new())?
+        false
+    } catch {
+        BpeError.BadLine { line } => line == 1u64
+        BpeError.DuplicateRank { .. } | BpeError.DuplicateToken { .. } | BpeError.EmptyToken { .. } | BpeError.RankTooLarge { .. } | BpeError.VocabTooLarge | BpeError.MissingByte { .. } | BpeError.UnknownToken { .. } => false
+    }
+    assert bad_line
+
+    let missing_byte = try {
+        let _ = Tokenizer.from_tiktoken_str("YQ== 0\n", Map.new())?
+        false
+    } catch {
+        BpeError.MissingByte { .. } => true
+        BpeError.BadLine { .. } | BpeError.DuplicateRank { .. } | BpeError.DuplicateToken { .. } | BpeError.EmptyToken { .. } | BpeError.RankTooLarge { .. } | BpeError.VocabTooLarge | BpeError.UnknownToken { .. } => false
+    }
+    assert missing_byte
+
+    let tok = train_demo_tokenizer()?
+    let unknown_tok = try {
+        let _ = tok.try_decode_bytes([999_999u32])?
+        false
+    } catch {
+        BpeError.UnknownToken { id } => id == 999_999u32
+        BpeError.BadLine { .. } | BpeError.DuplicateRank { .. } | BpeError.DuplicateToken { .. } | BpeError.EmptyToken { .. } | BpeError.RankTooLarge { .. } | BpeError.VocabTooLarge | BpeError.MissingByte { .. } => false
+    }
+    assert unknown_tok
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Budget Proof (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_encode_loop(tok: Tokenizer, text: [u8], mut scratch: EncodeScratch, mut out: Vec<u32>) -> u64 {
+    let total: u64 = 0
+    for _ in 0u64..16u64 {
+        out.clear()
+        tok.encode_into(text, mut scratch, mut out)
+        total += out.len()
+    }
+    total
+}
+
+test "warmed EncodeScratch encode_into performs strictly zero heap allocations" {
+    let tok = train_demo_tokenizer()?
+    let text = sample_corpus()
+    let scratch = EncodeScratch.with_capacity(256u64)
+    let out: Vec<u32> = Vec.with_capacity(text.len() + 16u64)
+    // Warm up once
+    tok.encode_into(text, mut scratch, mut out)
+    let expected = out.len() * 16u64
+    let got = zero_alloc_encode_loop(tok, text, mut scratch, mut out)
+    assert got == expected
+}
+
+// ---------------------------------------------------------------------------
+// Property Test (`std.Tape`): Lossless Byte Round-Trip on Arbitrary Inputs
+// ---------------------------------------------------------------------------
+
+test "property: arbitrary bytes round-trip losslessly through encode_bytes and decode_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tok = train_demo_tokenizer()?
+    let raw = t.bytes(64u64)
+    let ids = tok.encode_bytes(raw.view_of())
+    let back = tok.decode_bytes(ids.view_of())
+    assert back.len() == raw.len()
+    for i in 0u64..raw.len() {
+        assert back.byte(i) == raw[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Benchmarks (`blood bench`)
+// ---------------------------------------------------------------------------
+
+pub fn bench_bpe_encode_into(mut b: std.perf.Bencher) -> u64 {
+    let tok = try { train_demo_tokenizer()? } catch {
+        BpeError.BadLine { .. } | BpeError.DuplicateRank { .. } | BpeError.DuplicateToken { .. } | BpeError.EmptyToken { .. } | BpeError.RankTooLarge { .. } | BpeError.VocabTooLarge | BpeError.MissingByte { .. } | BpeError.UnknownToken { .. } => return 0u64
+    }
+    let text = sample_4x()
+    let scratch = EncodeScratch.with_capacity(256u64)
+    let out: Vec<u32> = Vec.with_capacity(text.len() + 32u64)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        tok.encode_into(text, mut scratch, mut out)
+        acc = acc.wrapping_add(std.u64.black_box(out.len()))
+    }
+    acc
+}
+
+pub fn bench_bpe_decode_into(mut b: std.perf.Bencher) -> u64 {
+    let tok = try { train_demo_tokenizer()? } catch {
+        BpeError.BadLine { .. } | BpeError.DuplicateRank { .. } | BpeError.DuplicateToken { .. } | BpeError.EmptyToken { .. } | BpeError.RankTooLarge { .. } | BpeError.VocabTooLarge | BpeError.MissingByte { .. } | BpeError.UnknownToken { .. } => return 0u64
+    }
+    let text = sample_4x()
+    let ids = tok.encode_ordinary(text)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        tok.decode_into(ids.view_of(), mut out)
+        acc = acc.wrapping_add(std.u64.black_box(out.len()))
+    }
+    acc
+}

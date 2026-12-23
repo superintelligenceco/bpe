@@ -1,0 +1,126 @@
+namespace bpe
+
+/// Train a byte-level BPE `Tokenizer` from `corpus` up to `vocab_size` tokens (`>= 256`),
+/// pre-tokenizing `corpus` with `pattern` (e.g. `Pattern.Cl100k` or `Pattern.O200k`).
+///
+/// Always includes all 256 single-byte base tokens (`0..256`), then greedily merges the most
+/// frequent adjacent token pair (deterministic tie-breaking by lowest `(left, right)` rank)
+/// until `vocab_size` is reached or no adjacent pair appears at least twice.
+pub fn train(corpus: [u8], vocab_size: u32, pattern: Pattern) -> Tokenizer fails { BpeError } {
+    if vocab_size < 256 || vocab_size > MAX_VOCAB {
+        fail .RankTooLarge(vocab_size)
+    }
+    let vocab = empty_vocab()
+    reserve_slots(mut vocab, vocab_size.to_u64())
+    for b in 0u32..256 {
+        add_token(mut vocab, [b.to_u8()], b, (b + 1).to_u64())?
+    }
+    let next_id: u32 = 256
+    if vocab_size == 256 || corpus.len() < 2 {
+        let tok = finish(move vocab, next_id.to_u64(), Map.new())?
+        return tok.with_pattern(pattern)
+    }
+
+    // Pre-tokenize corpus and deduplicate unique pieces with frequency weights
+    let piece_index: Map<Vec<u8>, u64> = Map.new()
+    let pieces: Vec<Vec<u32>> = []
+    let weights: Vec<u64> = []
+    let at: u64 = 0
+    while at < corpus.len() {
+        let end = piece_end(pattern, corpus, at)
+        let len = end - at
+        if len >= 2 {
+            let key: Vec<u8> = Vec.with_capacity(len)
+            for i in at..end { key.push(corpus[i]) }
+            let existing = try {
+                let idx = piece_index.get(key)?
+                weights[idx] += 1
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+            if !existing {
+                let idx = pieces.len()
+                let seq: Vec<u32> = Vec.with_capacity(len)
+                for i in at..end { seq.push(corpus[i].to_u32()) }
+                piece_index.insert(key, idx)
+                pieces.push(seq)
+                weights.push(1)
+            }
+        }
+        at = end
+    }
+
+    let pair_counts: Map<u64, u64> = Map.new()
+    let merged_bytes: Vec<u8> = []
+    let rewritten: Vec<u32> = []
+
+    while next_id < vocab_size {
+        pair_counts.clear()
+        for pi in 0..pieces.len() {
+            let seq = pieces[pi].view_of()
+            if seq.len() < 2 { continue }
+            let w = weights[pi]
+            for j in 0..(seq.len() - 1) {
+                let pair = (seq[j].to_u64() << 32) | seq[j + 1].to_u64()
+                let cur = try { pair_counts.get(pair)? } catch { std.NotFound { .. } => 0u64 }
+                pair_counts.insert(pair, cur + w)
+            }
+        }
+
+        // Find highest-frequency pair (deterministic tie-break: smallest packed pair key)
+        let best_pair: u64 = 0
+        let best_count: u64 = 0
+        let ks = pair_counts.keys_view()
+        let vs = pair_counts.values_view()
+        for i in 0..ks.len() {
+            let c = vs[i]
+            let p = ks[i]
+            if c > best_count || (c == best_count && c > 0 && p < best_pair) {
+                best_count = c
+                best_pair = p
+            }
+        }
+        if best_count < 2 { break }
+
+        let left = (best_pair >> 32).to_u32()
+        let right = (best_pair & 0xFFFF_FFFF).to_u32()
+
+        // Concatenate token bytes for (left, right) and register new token
+        merged_bytes.clear()
+        merged_bytes.push_bytes(token_view(vocab, left))
+        merged_bytes.push_bytes(token_view(vocab, right))
+        add_token(mut vocab, merged_bytes.view_of(), next_id, (next_id + 1).to_u64())?
+
+        // Rewrite all occurrences of (left, right) -> next_id
+        for pi in 0..pieces.len() {
+            let seq = pieces[pi].view_of()
+            if seq.len() < 2 { continue }
+            let has_pair = for j in 0..(seq.len() - 1) {
+                if seq[j] == left && seq[j + 1] == right { break true }
+            } else {
+                false
+            }
+            if !has_pair { continue }
+            rewritten.clear()
+            let j: u64 = 0
+            while j < seq.len() {
+                if j + 1 < seq.len() && seq[j] == left && seq[j + 1] == right {
+                    rewritten.push(next_id)
+                    j += 2
+                } else {
+                    rewritten.push(seq[j])
+                    j += 1
+                }
+            }
+            let next_seq: Vec<u32> = Vec.with_capacity(rewritten.len())
+            for tok in rewritten.view_of() { next_seq.push(tok) }
+            pieces[pi] = next_seq
+        }
+
+        next_id += 1
+    }
+
+    let tok = finish(move vocab, next_id.to_u64(), Map.new())?
+    tok.with_pattern(pattern)
+}

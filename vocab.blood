@@ -1,0 +1,176 @@
+namespace bpe
+
+/// No token. Ranks stop far below it.
+priv const NO_RANK: u32 = 0xFFFF_FFFF
+
+/// Ids at or past this are refused, so a corrupt rank cannot ask for gigabytes of offsets.
+pub const MAX_VOCAB: u32 = 16_777_216
+
+/// Keys of eight or more bytes are a hash with this bit set; shorter keys are the bytes themselves
+/// under their length, so equal keys mean equal tokens.
+priv const HASHED: u64 = 0x8000_0000_0000_0000
+
+@derive(Copy)
+priv struct Slot {
+    key: u64
+    id: u32
+}
+
+/// Every token's bytes in one arena, and an open-addressed table from bytes back to id.
+priv struct Vocab {
+    token_arena: Vec<u8>
+    token_offsets: Vec<u32>
+    /// Zero marks an id nobody uses.
+    token_lens: Vec<u32>
+    slots: Vec<Slot>
+    /// `64 - log2(slots.len())`
+    slot_shift: u64
+    /// Ids of all two-byte tokens, indexed by the pair as a little-endian `u16`.
+    pairs: Vec<u32>
+    longest: u64
+}
+
+/// The low `len` bytes at `at` as a little-endian word. `len` is 1 to 7.
+@inline
+@overflow(wrap)
+priv fn short_word(text: [u8], at: u64, len: u64) -> u64 {
+    let n = text.len()
+    let keep = (1u64 << (len * 8)) - 1
+    if n >= 8 && at <= n - 8 { return std.bytes.load_u64_le(text, at) & keep }
+    if n >= 8 { return (std.bytes.load_u64_le(text, n - 8) >> ((at + 8 - n) * 8)) & keep }
+    let word: u64 = 0
+    for i in 0..len {
+        word |= text[at + i].to_u64() << (i * 8)
+    }
+    word
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_step(h: u64, word: u64) -> u64 {
+    let x = (h ^ word) * 0x9E37_79B9_7F4A_7C15
+    x ^ (x >> 32)
+}
+
+/// Hash of eight or more bytes.
+@inline
+@overflow(wrap)
+priv fn long_key(text: [u8], at: u64, len: u64) -> u64 {
+    let h = len
+    let i: u64 = 0
+    while i + 8 < len {
+        h = hash_step(h, std.bytes.load_u64_le(text, at + i))
+        i += 8
+    }
+    hash_step(h, std.bytes.load_u64_le(text, at + len - 8)) | HASHED
+}
+
+@inline
+@overflow(wrap)
+priv fn key_of(text: [u8], at: u64, len: u64) -> u64 {
+    if len < 8 { short_word(text, at, len) | (len << 56) } else { long_key(text, at, len) }
+}
+
+priv fn empty_vocab() -> Vocab {
+    Vocab {
+        token_arena: []
+        token_offsets: []
+        token_lens: []
+        slots: Vec.filled(1024, Slot { key: 0, id: NO_RANK })
+        slot_shift: 54
+        pairs: Vec.filled(65536, NO_RANK)
+        longest: 0
+    }
+}
+
+/// Whether the token `id` is exactly `text[at..at + len]`.
+@inline
+@overflow(wrap)
+priv fn same_token(v: Vocab, id: u32, text: [u8], at: u64, len: u64) -> bool {
+    let i = id.to_u64()
+    if v.token_lens[i].to_u64() != len { return false }
+    let from = v.token_offsets[i].to_u64()
+    let off: u64 = 0
+    while off + 8 < len {
+        if std.bytes.load_u64_le(v.token_arena, from + off) != std.bytes.load_u64_le(text, at + off) { return false }
+        off += 8
+    }
+    std.bytes.load_u64_le(v.token_arena, from + len - 8) == std.bytes.load_u64_le(text, at + len - 8)
+}
+
+/// Id of the mergeable token `text[at..at + len]`, or `NO_RANK`. `len` is at least 1.
+@inline
+@overflow(wrap)
+priv fn find_token(v: Vocab, text: [u8], at: u64, len: u64) -> u32 {
+    if len > v.longest { return NO_RANK }
+    let key = key_of(text, at, len)
+    let mask = v.slots.len() - 1
+    let i = (key * 0x9E37_79B9_7F4A_7C15) >> v.slot_shift
+    loop {
+        let slot = v.slots[i & mask]
+        if slot.id == NO_RANK { return NO_RANK }
+        if slot.key == key && (len < 8 || same_token(v, slot.id, text, at, len)) { return slot.id }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn place(mut slots: Vec<Slot>, shift: u64, slot: Slot) {
+    let mask = slots.len() - 1
+    let i = ((slot.key * 0x9E37_79B9_7F4A_7C15) >> shift) & mask
+    while slots[i].id != NO_RANK { i = (i + 1) & mask }
+    slots[i] = slot
+}
+
+/// Doubles the table until `tokens` fill at most half of it.
+priv fn reserve_slots(mut v: Vocab, tokens: u64) {
+    if tokens * 2 <= v.slots.len() { return }
+    let size = v.slots.len()
+    let shift = v.slot_shift
+    while size < tokens * 2 {
+        size *= 2
+        shift -= 1
+    }
+    let grown: Vec<Slot> = Vec.filled(size, Slot { key: 0, id: NO_RANK })
+    for slot in v.slots {
+        if slot.id != NO_RANK { place(mut grown, shift, slot) }
+    }
+    v.slots = grown
+    v.slot_shift = shift
+}
+
+/// Stores `bytes` under `id` for decoding only.
+priv fn add_bytes(mut v: Vocab, bytes: [u8], id: u32) fails { BpeError } {
+    if bytes.len() == 0 { fail .EmptyToken(id) }
+    if id >= MAX_VOCAB { fail .RankTooLarge(id) }
+    let i = id.to_u64()
+    while v.token_lens.len() <= i {
+        v.token_lens.push(0)
+        v.token_offsets.push(0)
+    }
+    if v.token_lens[i] != 0 { fail .DuplicateRank(id) }
+    if v.token_arena.len() + bytes.len() > std.u32.MAX.to_u64() { fail .VocabTooLarge }
+    v.token_offsets[i] = v.token_arena.len().to_u32()
+    v.token_lens[i] = bytes.len().to_u32()
+    v.token_arena.push_bytes(bytes)
+}
+
+/// Adds a mergeable token. `count` is how many the table holds with this one.
+priv fn add_token(mut v: Vocab, bytes: [u8], id: u32, count: u64) fails { BpeError } {
+    if bytes.len() > 0 && find_token(v, bytes, 0, bytes.len()) != NO_RANK { fail .DuplicateToken(id) }
+    add_bytes(mut v, bytes, id)?
+    reserve_slots(mut v, count)
+    place(mut v.slots, v.slot_shift, Slot { key: key_of(bytes, 0, bytes.len()), id })
+    if bytes.len() == 2 { v.pairs[bytes[0].to_u64() | (bytes[1].to_u64() << 8)] = id }
+    v.longest = std.num.max(v.longest, bytes.len())
+}
+
+/// Bytes of `id`, empty when nobody uses it.
+@inline
+@overflow(wrap)
+priv fn token_view(v: Vocab, id: u32) -> [u8] {
+    let i = id.to_u64()
+    if i >= v.token_lens.len() { return v.token_arena.view_of()[0..0] }
+    let from = v.token_offsets[i].to_u64()
+    v.token_arena.view_of()[from..from + v.token_lens[i].to_u64()]
+}

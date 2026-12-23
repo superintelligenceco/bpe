@@ -1,0 +1,294 @@
+namespace bpe
+
+/// Which published split rule cuts text into pieces before merging. A vocabulary only gives
+/// `tiktoken`'s ids with the rule it was trained under.
+@derive(Copy, Eq, Show)
+pub enum Pattern {
+    /// `cl100k_base` (GPT-3.5 and GPT-4).
+    Cl100k
+    /// `o200k_base` and `o200k_harmony` (GPT-4o and later).
+    O200k
+    /// `r50k_base`, `p50k_base` and `gpt2`.
+    R50k
+}
+
+/// The special tokens `tiktoken` registers for `cl100k_base`, `o200k_base` or `r50k_base`.
+pub fn Pattern.special_tokens(p: Pattern) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    match p {
+        .Cl100k => {
+            out.insert("<|endoftext|>", 100257)
+            out.insert("<|fim_prefix|>", 100258)
+            out.insert("<|fim_middle|>", 100259)
+            out.insert("<|fim_suffix|>", 100260)
+            out.insert("<|endofprompt|>", 100276)
+        }
+        .O200k => {
+            out.insert("<|endoftext|>", 199999)
+            out.insert("<|endofprompt|>", 200018)
+        }
+        .R50k => out.insert("<|endoftext|>", 50256)
+    }
+    out
+}
+
+/// `\p{L}`
+priv const LETTER: u32 = 1
+/// `\p{N}`
+priv const NUMBER: u32 = 2
+/// `\s`
+priv const SPACE: u32 = 4
+/// `[\r\n]`
+priv const NEWLINE: u32 = 8
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`
+priv const UPPER: u32 = 16
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`
+priv const LOWER: u32 = 32
+
+/// Set on every table byte so that it prints; stands for no class.
+priv const CLASS_BIAS: u32 = 64
+/// A scalar is its class bits plus its width in bytes times this.
+priv const WIDTH_SHIFT: u32 = 8
+
+/// Classifies the scalar at `at`: class bits, with its byte width above `WIDTH_SHIFT`. A byte
+/// that does not start valid UTF-8 counts as one byte of punctuation.
+@inline
+@overflow(wrap)
+priv fn scalar_at(text: [u8], at: u64) -> u32 {
+    let first = text[at]
+    if first < 128 {
+        (UNICODE_CLASSES[first.to_u64()].to_u32() - CLASS_BIAS) | (1 << WIDTH_SHIFT)
+    } else {
+        wide_scalar_at(text, at)
+    }
+}
+
+/// The continuation byte's six bits, or 64 when there is none at `at`.
+@inline
+@overflow(wrap)
+priv fn continuation(text: [u8], at: u64) -> u32 {
+    if at < text.len() && (text[at] & 0xC0) == 0x80 { (text[at] & 0x3F).to_u32() } else { 64 }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn wide_scalar_at(text: [u8], at: u64) -> u32 {
+    let invalid: u32 = 1 << WIDTH_SHIFT
+    let first = text[at].to_u32()
+    let b = continuation(text, at + 1)
+    if first < 0xC2 || first > 0xF4 || b == 64 { return invalid }
+    if first < 0xE0 { return class_of(((first & 0x1F) << 6) | b) | (2 << WIDTH_SHIFT) }
+    let c = continuation(text, at + 2)
+    if c == 64 { return invalid }
+    if first < 0xF0 {
+        let scalar = ((first & 0x0F) << 12) | (b << 6) | c
+        if scalar < 0x800 || (scalar >= 0xD800 && scalar < 0xE000) { return invalid }
+        return class_of(scalar) | (3 << WIDTH_SHIFT)
+    }
+    let d = continuation(text, at + 3)
+    let scalar = ((first & 0x07) << 18) | (b << 12) | (c << 6) | d
+    if d == 64 || scalar < 0x10000 || scalar > 0x10FFFF { return invalid }
+    class_of(scalar) | (4 << WIDTH_SHIFT)
+}
+
+@inline
+@overflow(wrap)
+priv fn class_of(scalar: u32) -> u32 {
+    let run = std.num.min((scalar >> 7).to_u64(), UNICODE_BLOCKS.len() - 1)
+    let slot = UNICODE_BLOCKS[run].to_u64() * 128 + (scalar & 127).to_u64()
+    UNICODE_CLASSES[slot].to_u32() - CLASS_BIAS
+}
+
+@inline
+@overflow(wrap)
+priv fn width_of(scalar: u32) -> u64 { (scalar >> WIDTH_SHIFT).to_u64() }
+
+/// End of the run from `at` whose scalars all have a class in `any`.
+@inline
+@overflow(wrap)
+priv fn run_of(text: [u8], from: u64, any: u32) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = scalar_at(text, at)
+        if (c & any) == 0 { break }
+        at += width_of(c)
+    }
+    at
+}
+
+/// End of the run from `at` that is neither space, letter nor number.
+@inline
+@overflow(wrap)
+priv fn run_of_other(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = scalar_at(text, at)
+        if (c & (SPACE | LETTER | NUMBER)) != 0 { break }
+        at += width_of(c)
+    }
+    at
+}
+
+/// End of `\p{N}{1,3}` when `at` is on a number.
+@inline
+@overflow(wrap)
+priv fn run_of_three(text: [u8], from: u64) -> u64 {
+    let at = from
+    for _ in 0..3 {
+        if at >= text.len() { break }
+        let c = scalar_at(text, at)
+        if (c & NUMBER) == 0 { break }
+        at += width_of(c)
+    }
+    at
+}
+
+/// End of the contraction whose apostrophe is at `at`, or `at` when there is none.
+@overflow(wrap)
+priv fn contraction(text: [u8], at: u64, any_case: bool) -> u64 {
+    let n = text.len()
+    if at + 1 >= n || text[at] != '\'' { return at }
+    let fold: u8 = if any_case { 0x20 } else { 0 }
+    let a = text[at + 1] | fold
+    if a == 's' || a == 't' || a == 'm' || a == 'd' { return at + 2 }
+    if at + 2 >= n { return at }
+    let b = text[at + 2] | fold
+    if (a == 'l' && b == 'l') || (a == 'v' && b == 'e') || (a == 'r' && b == 'e') { return at + 3 }
+    // Unicode case folding also makes U+017F, the long s, an `s`.
+    if any_case && text[at + 1] == 0xC5 && text[at + 2] == 0xBF { return at + 3 }
+    at
+}
+
+/// End of the whitespace piece at `from`. `newlines` ends it after its last line break;
+/// `whole_tail` first takes all of it when it closes the text.
+@overflow(wrap)
+priv fn space_piece(text: [u8], from: u64, newlines: bool, whole_tail: bool) -> u64 {
+    let at = from
+    let last = from
+    let after_newline = from
+    while at < text.len() {
+        let c = scalar_at(text, at)
+        if (c & SPACE) == 0 { break }
+        last = at
+        at += width_of(c)
+        if (c & NEWLINE) != 0 { after_newline = at }
+    }
+    let closes = at == text.len()
+    if closes && whole_tail { return at }
+    if newlines && after_newline > from { return after_newline }
+    // `\s+(?!\S)` leaves the last space to lead the next word.
+    if closes || last == from { at } else { last }
+}
+
+/// End of the piece that starts at `at`, which must be inside `text`.
+@inline
+priv fn piece_end(p: Pattern, text: [u8], at: u64) -> u64 {
+    match p {
+        .Cl100k => cl100k_end(text, at)
+        .O200k => o200k_end(text, at)
+        .R50k => r50k_end(text, at)
+    }
+}
+
+/// `'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s`
+@overflow(wrap)
+priv fn cl100k_end(text: [u8], at: u64) -> u64 {
+    let c = scalar_at(text, at)
+    let next = at + width_of(c)
+    if (c & LETTER) != 0 { return run_of(text, next, LETTER) }
+    if (c & NUMBER) != 0 { return run_of_three(text, at) }
+    if text[at] == '\'' {
+        let end = contraction(text, at, true)
+        if end > at { return end }
+    }
+    if (c & NEWLINE) == 0 {
+        let word = run_of(text, next, LETTER)
+        if word > next { return word }
+    }
+    let from = if text[at] == ' ' { next } else { at }
+    let end = run_of_other(text, from)
+    if end > from { return run_of(text, end, NEWLINE) }
+    space_piece(text, at, true, true)
+}
+
+/// The upper-then-lower word rules of `o200k_base` from `from`, or `from` when neither matches.
+/// Letters without case and marks are in both classes, so a word ends at the last of those when no
+/// lowercase letter follows its capitals.
+@overflow(wrap)
+priv fn cased_word(text: [u8], from: u64, capitals_alone: bool) -> u64 {
+    let at = from
+    let after_both = from
+    while at < text.len() {
+        let c = scalar_at(text, at)
+        if (c & UPPER) == 0 {
+            if (c & LOWER) != 0 { return run_of(text, at, LOWER) }
+            break
+        }
+        at += width_of(c)
+        if (c & LOWER) != 0 { after_both = at }
+    }
+    if after_both > from {
+        after_both
+    } else if capitals_alone {
+        at
+    } else {
+        from
+    }
+}
+
+/// `[^\r\n\p{L}\p{N}]?UPPER*LOWER+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?UPPER+LOWER*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+@overflow(wrap)
+priv fn o200k_end(text: [u8], at: u64) -> u64 {
+    let c = scalar_at(text, at)
+    let next = at + width_of(c)
+    if (c & NUMBER) != 0 { return run_of_three(text, at) }
+    if (c & LETTER) != 0 { return contraction_after(text, cased_word(text, at, true)) }
+    if (c & NEWLINE) == 0 {
+        // A mark can lead a word or be one, and being one beats leading bare capitals.
+        let is_mark = (c & LOWER) != 0
+        let word = cased_word(text, next, !is_mark)
+        if word > next { return contraction_after(text, word) }
+        if is_mark { return contraction_after(text, next) }
+    }
+    let from = if text[at] == ' ' { next } else { at }
+    let end = run_of_other(text, from)
+    if end > from {
+        while end < text.len() && (text[end] == '\r' || text[end] == '\n' || text[end] == '/') { end += 1 }
+        return end
+    }
+    space_piece(text, at, true, false)
+}
+
+@inline
+priv fn contraction_after(text: [u8], at: u64) -> u64 {
+    if at < text.len() && text[at] == '\'' { contraction(text, at, true) } else { at }
+}
+
+/// `'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s`
+@overflow(wrap)
+priv fn r50k_end(text: [u8], at: u64) -> u64 {
+    if text[at] == '\'' {
+        let end = contraction(text, at, false)
+        if end > at { return end }
+    }
+    let from = if text[at] == ' ' { at + 1 } else { at }
+    if from < text.len() {
+        let c = scalar_at(text, from)
+        let next = from + width_of(c)
+        if (c & LETTER) != 0 { return run_of(text, next, LETTER) }
+        if (c & NUMBER) != 0 { return run_of(text, next, NUMBER) }
+        if (c & SPACE) == 0 { return run_of_other(text, next) }
+    }
+    space_piece(text, at, false, true)
+}
+
+/// Calls `visit` with each piece of `text`, in order. The pieces are never empty and join back to
+/// `text`; merging never crosses from one to the next.
+pub fn Pattern.for_each_piece(p: Pattern, text: [u8], visit: |[u8]| -> ()) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = piece_end(p, text, at)
+        visit(text[at..end])
+        at = end
+    }
+}
