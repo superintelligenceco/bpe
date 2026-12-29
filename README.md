@@ -1,5 +1,7 @@
 # bpe (Blood)
 
+[![BloodPkg](https://bloodpkg.org/badge/superintelligenceco/bpe.svg)](https://bloodpkg.org/pkg/superintelligenceco/bpe/)
+
 High-performance, **100% `tiktoken`-compatible** pure-**Blood** Byte-Pair Encoding (BPE) tokenizer — **6.5×–9.3× faster single-core and 10.6×–14.4× faster 4-core than OpenAI's Rust `tiktoken 0.14.0`**, with zero external dependencies and zero-allocation hot-loop encoding.
 
 ## Why `bpe`?
